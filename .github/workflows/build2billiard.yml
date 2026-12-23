@@ -1,0 +1,440 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/billiard/aim
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'billiard.aim'
+            compileSdk 34
+            defaultConfig { applicationId 'billiard.aim'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <application android:label="Billiard Aim" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Aim" android:foregroundServiceType="mediaProjection" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/billiard/aim/Main.java <<'EOF'
+          package billiard.aim;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.Button;
+
+          public class Main extends Activity {
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              Button s = new Button(this);
+              s.setText("Start aim overlay");
+              s.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this)) {
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                  return;
+                }
+                MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
+                startActivityForResult(Build.VERSION.SDK_INT >= 34
+                    ? m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    : m.createScreenCaptureIntent(), 1);
+              });
+              setContentView(s);
+            }
+            protected void onActivityResult(int q, int code, Intent data) {
+              if (code != RESULT_OK) return;
+              startForegroundService(new Intent(this, Aim.class).putExtra("code", code).putExtra("data", data));
+              moveTaskToBack(true);
+            }
+          }
+          EOF
+          cat > app/src/main/java/billiard/aim/Aim.java <<'EOF'
+          package billiard.aim;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.content.res.Configuration;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.hardware.display.*;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.*;
+          import android.widget.*;
+          import java.nio.ByteBuffer;
+          import java.util.*;
+
+          public class Aim extends Service {
+            WindowManager wm; MediaProjection proj; VirtualDisplay vd; ImageReader reader; Image last;
+            ByteBuffer buf; int rowStride, pixStride, W, H, dpi;
+            float r, left, top, right, bottom;
+            boolean corners = true, flip, found, stick;
+            double angle = Double.NaN;
+            float[] cue; final List<float[]> balls = new ArrayList<>();
+            final int[] origin = new int[2];
+            final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            final Handler ui = new Handler(Looper.getMainLooper());
+            View draw; LinearLayout bar; TextView status; final View[] handles = new View[4];
+            final Runnable loop = new Runnable() {
+              public void run() {
+                if (found) analyse();
+                status.setText(!found ? "Open game, tap Table" : balls.size() + " balls, white " + (cue != null ? "OK" : "?") + ", stick " + (stick ? "OK" : "?"));
+                draw.invalidate();
+                ui.postDelayed(this, 100);
+              }
+            };
+
+            public IBinder onBind(Intent i) { return null; }
+
+            public int onStartCommand(Intent i, int flags, int id) {
+              if (proj != null || i == null) return START_NOT_STICKY;
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("a", "Aim", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "a").setContentTitle("Billiard Aim running")
+                  .setSmallIcon(android.R.drawable.ic_menu_view).build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+              proj = getSystemService(MediaProjectionManager.class)
+                  .getMediaProjection(i.getIntExtra("code", 0), (Intent) i.getParcelableExtra("data"));
+              proj.registerCallback(new MediaProjection.Callback() { public void onStop() { stopSelf(); } }, ui);
+              wm = getSystemService(WindowManager.class);
+              size();
+              draw = new View(this) { protected void onDraw(Canvas c) { render(this, c); } };
+              WindowManager.LayoutParams p = params(-1, -1, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+              p.alpha = 0.8f;
+              wm.addView(draw, p);
+              for (int k = 0; k < 4; k++) handles[k] = handle(k);
+              bar = new LinearLayout(this);
+              status = new TextView(this);
+              status.setTextColor(Color.WHITE); status.setBackgroundColor(0xaa000000);
+              bar.addView(status);
+              button("Table", () -> { show(false); ui.postDelayed(() -> { findTable(); show(true); place(); }, 350); });
+              button("Corners", () -> { corners = !corners; show(true); });
+              button("Flip", () -> flip = !flip);
+              button("-", () -> r = Math.max(6, r - 1));
+              button("+", () -> r++);
+              button("Exit", this::stopSelf);
+              WindowManager.LayoutParams q = params(-2, -2, 0);
+              q.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+              wm.addView(bar, q);
+              vd = proj.createVirtualDisplay("aim", W, H, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                  reader.getSurface(), null, null);
+              ui.postDelayed(this::place, 300);
+              ui.postDelayed(loop, 500);
+              return START_NOT_STICKY;
+            }
+
+            DisplayMetrics metrics() {
+              DisplayMetrics m = new DisplayMetrics();
+              getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(m);
+              return m;
+            }
+
+            void size() {
+              DisplayMetrics m = metrics();
+              W = m.widthPixels; H = m.heightPixels; dpi = m.densityDpi;
+              left = W * .15f; top = H * .2f; right = W * .85f; bottom = H * .8f; r = Math.max(W, H) / 100f;
+              reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 3);
+              reader.setOnImageAvailableListener(x -> {
+                Image n = x.acquireLatestImage();
+                if (n != null) { if (last != null) last.close(); last = n; }
+              }, ui);
+            }
+
+            public void onConfigurationChanged(Configuration c) {
+              DisplayMetrics m = metrics();
+              if (vd == null || (m.widthPixels == W && m.heightPixels == H)) return;
+              ImageReader old = reader;
+              if (last != null) last.close();
+              last = null; cue = null; balls.clear(); found = false; angle = Double.NaN;
+              size();
+              vd.resize(W, H, dpi); vd.setSurface(reader.getSurface()); old.close();
+              ui.postDelayed(this::place, 300);
+            }
+
+            WindowManager.LayoutParams params(int w, int h, int extra) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | extra, PixelFormat.TRANSLUCENT);
+              p.gravity = Gravity.TOP | Gravity.LEFT;
+              p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+              return p;
+            }
+
+            View handle(int k) {
+              View v = new View(this);
+              GradientDrawable g = new GradientDrawable();
+              g.setShape(GradientDrawable.OVAL); g.setStroke(5, Color.MAGENTA); g.setColor(0x22ffffff);
+              v.setBackground(g);
+              v.setOnTouchListener((x, e) -> {
+                if (k % 2 == 0) left = e.getRawX(); else right = e.getRawX();
+                if (k < 2) top = e.getRawY(); else bottom = e.getRawY();
+                found = true; place(); return true;
+              });
+              int d = (int) (40 * getResources().getDisplayMetrics().density);
+              wm.addView(v, params(d, d, 0));
+              return v;
+            }
+
+            void place() {
+              draw.getLocationOnScreen(origin);
+              for (int k = 0; k < 4; k++) {
+                WindowManager.LayoutParams p = (WindowManager.LayoutParams) handles[k].getLayoutParams();
+                p.x = (int) (k % 2 == 0 ? left : right) - p.width / 2 - origin[0];
+                p.y = (int) (k < 2 ? top : bottom) - p.height / 2 - origin[1];
+                wm.updateViewLayout(handles[k], p);
+              }
+            }
+
+            void button(String label, Runnable run) {
+              Button b = new Button(this);
+              b.setText(label); b.setMinWidth(0); b.setMinimumWidth(0);
+              b.setOnClickListener(x -> run.run()); bar.addView(b);
+            }
+
+            void show(boolean on) {
+              draw.setVisibility(on ? View.VISIBLE : View.INVISIBLE);
+              bar.setVisibility(on ? View.VISIBLE : View.INVISIBLE);
+              for (View h : handles) h.setVisibility(on && corners ? View.VISIBLE : View.INVISIBLE);
+            }
+
+            boolean frame() {
+              if (last == null) return false;
+              Image.Plane p = last.getPlanes()[0];
+              buf = p.getBuffer(); rowStride = p.getRowStride(); pixStride = p.getPixelStride();
+              return true;
+            }
+
+            int rgb(int x, int y) {
+              int o = y * rowStride + x * pixStride;
+              return (buf.get(o) & 255) << 16 | (buf.get(o + 1) & 255) << 8 | (buf.get(o + 2) & 255);
+            }
+
+            static boolean ink(int c) { return (c >> 16) > 180 && (c >> 8 & 255) < 80 && (c & 255) > 180; }
+
+            static int diff(int a, int b) {
+              return Math.abs((a >> 16) - (b >> 16)) + Math.abs((a >> 8 & 255) - (b >> 8 & 255)) + Math.abs((a & 255) - (b & 255));
+            }
+
+            int common(int x0, int y0, int x1, int y1, int s) {
+              int[] hist = new int[4096];
+              int best = 0;
+              for (int y = y0; y < y1; y += s) for (int x = x0; x < x1; x += s) {
+                int c = rgb(x, y);
+                if (ink(c)) continue;
+                int k = (c >> 20 & 15) << 8 | (c >> 12 & 15) << 4 | (c >> 4 & 15);
+                if (++hist[k] > hist[best]) best = k;
+              }
+              return (best >> 8) << 20 | (best >> 4 & 15) << 12 | (best & 15) << 4 | 0x080808;
+            }
+
+            static List<long[]> blobs(boolean[] on, int w, int h) {
+              List<long[]> out = new ArrayList<>();
+              int[] stack = new int[w * h];
+              for (int i = 0; i < on.length; i++) {
+                if (!on[i]) continue;
+                long[] b = {0, w, 0, h, 0, 0, 0};
+                int sp = 0;
+                stack[sp++] = i; on[i] = false;
+                while (sp > 0) {
+                  int k = stack[--sp], x = k % w, y = k / w;
+                  b[0]++; b[5] += x; b[6] += y;
+                  b[1] = Math.min(b[1], x); b[2] = Math.max(b[2], x); b[3] = Math.min(b[3], y); b[4] = Math.max(b[4], y);
+                  int[] near = {x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k - w, y < h - 1 ? k + w : -1};
+                  for (int m : near) if (m >= 0 && on[m]) { on[m] = false; stack[sp++] = m; }
+                }
+                out.add(b);
+              }
+              return out;
+            }
+
+            static boolean[] erode(boolean[] in, int w, int h, int k, boolean across) {
+              boolean[] out = new boolean[w * h];
+              int lines = across ? h : w, len = across ? w : h, step = across ? 1 : w;
+              for (int l = 0; l < lines; l++) {
+                int start = across ? l * w : l, run = 0;
+                for (int i = 0; i < len; i++) {
+                  run = in[start + i * step] ? run + 1 : 0;
+                  if (run > 2 * k) out[start + (i - k) * step] = true;
+                }
+              }
+              return out;
+            }
+
+            void findTable() {
+              if (!frame()) return;
+              int s = 6, w = W / s, h = H / s, felt = common(W / 4, H / 4, 3 * W / 4, 3 * H / 4, s);
+              boolean[] on = new boolean[w * h];
+              for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) on[y * w + x] = diff(rgb(x * s, y * s), felt) < 45;
+              long[] big = null;
+              for (long[] b : blobs(on, w, h)) if (big == null || b[0] > big[0]) big = b;
+              if (big == null) return;
+              left = big[1] * s; right = (big[2] + 1) * s; top = big[3] * s; bottom = (big[4] + 1) * s;
+              r = Math.max(right - left, bottom - top) / 70f;
+              found = true; angle = Double.NaN;
+            }
+
+            void analyse() {
+              if (!frame()) return;
+              int x0 = (int) Math.max(0, Math.min(left, right)), x1 = (int) Math.min(W - 1, Math.max(left, right));
+              int y0 = (int) Math.max(0, Math.min(top, bottom)), y1 = (int) Math.min(H - 1, Math.max(top, bottom));
+              int s = Math.max(1, (int) (r / 8)), w = (x1 - x0) / s, h = (y1 - y0) / s;
+              if (w < 10 || h < 10) return;
+              int felt = common(x0, y0, x1, y1, s);
+              boolean[] on = new boolean[w * h];
+              for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                int c = rgb(x0 + x * s, y0 + y * s);
+                on[y * w + x] = !ink(c) && diff(c, felt) > 70;
+              }
+              int k = Math.max(1, Math.round(.45f * r / s));
+              cue = null; balls.clear(); stick = false;
+              float best = 150;
+              for (long[] b : blobs(erode(erode(on, w, h, k, true), w, h, k, false), w, h)) {
+                float bw = (b[2] - b[1] + 1) * s, bh = (b[4] - b[3] + 1) * s;
+                if (bw < .3f * r || bw > 1.7f * r || bh < .3f * r || bh > 1.7f * r) continue;
+                float bx = x0 + (float) b[5] / b[0] * s, by = y0 + (float) b[6] / b[0] * s;
+                boolean pocket = false;
+                for (float px : new float[] {left, (left + right) / 2, right})
+                  for (float py : new float[] {top, bottom}) pocket |= Math.hypot(bx - px, by - py) < 1.6f * r;
+                if (pocket) continue;
+                float white = 0;
+                for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {
+                  int c = rgb(Math.max(0, Math.min(W - 1, (int) (bx + i * .4f * r))), Math.max(0, Math.min(H - 1, (int) (by + j * .4f * r))));
+                  white += Math.min(c >> 16, Math.min(c >> 8 & 255, c & 255)) / 9f;
+                }
+                float[] ball = {bx, by};
+                balls.add(ball);
+                if (white > best) { best = white; cue = ball; }
+              }
+              if (cue == null) { angle = Double.NaN; return; }
+              balls.remove(cue);
+              findStick(felt, x0, y0, x1, y1);
+            }
+
+            boolean solid(float x, float y, int felt) {
+              if (x < 0 || y < 0 || x >= W || y >= H) return false;
+              int c = rgb((int) x, (int) y);
+              return !ink(c) && diff(c, felt) > 60;
+            }
+
+            void findStick(int felt, int x0, int y0, int x1, int y1) {
+              int[] score = new int[720];
+              int best = 0;
+              float step = Math.max(2, r / 6), o = .15f * r;
+              for (int a = 0; a < 720; a++) {
+                float dx = (float) Math.cos(a * Math.PI / 360), dy = (float) Math.sin(a * Math.PI / 360);
+                int run = 0, gap = 0;
+                for (float d = 1.2f * r; d < 16 * r; d += step) {
+                  float x = cue[0] + dx * d, y = cue[1] + dy * d;
+                  if (x < x0 || x > x1 || y < y0 || y > y1) break;
+                  boolean hit = solid(x, y, felt) && solid(x - dy * o, y + dx * o, felt) && solid(x + dy * o, y - dx * o, felt);
+                  for (float[] b : balls) if (Math.hypot(x - b[0], y - b[1]) < 1.2f * r) hit = false;
+                  if (hit) { run++; gap = 0; } else if (++gap > 1) run = 0;
+                  score[a] = Math.max(score[a], run);
+                }
+                if (score[a] > score[best]) best = a;
+              }
+              if (score[best] * step < 3 * r) return;
+              double sx = 0, sy = 0;
+              for (int n = -20; n <= 20; n++) {
+                int a = (best + n + 720) % 720;
+                if (score[a] >= .9 * score[best]) { sx += Math.cos(a * Math.PI / 360); sy += Math.sin(a * Math.PI / 360); }
+              }
+              double now = Math.atan2(sy, sx), change = Math.atan2(Math.sin(now - angle), Math.cos(now - angle));
+              angle = Double.isNaN(angle) || Math.abs(change) > .1 ? now : angle + change / 2;
+              stick = true;
+            }
+
+            void render(View v, Canvas c) {
+              v.getLocationOnScreen(origin);
+              c.translate(-origin[0], -origin[1]);
+              paint.setStyle(Paint.Style.STROKE); paint.setColor(Color.MAGENTA); paint.setStrokeWidth(4);
+              if (corners) c.drawRect(left, top, right, bottom, paint);
+              if (cue == null || Double.isNaN(angle)) return;
+              double a = flip ? angle : angle + Math.PI;
+              trace(c, cue[0], cue[1], (float) Math.cos(a), (float) Math.sin(a), null, 0, 1.3f * r);
+            }
+
+            void trace(Canvas c, float px, float py, float dx, float dy, float[] skip, int depth, float start) {
+              for (int bounce = 0; bounce < 4; bounce++) {
+                float tx = dx > 0 ? (right - r - px) / dx : dx < 0 ? (left + r - px) / dx : 1e9f;
+                float ty = dy > 0 ? (bottom - r - py) / dy : dy < 0 ? (top + r - py) / dy : 1e9f;
+                float t = Math.max(0, Math.min(tx, ty));
+                float[] hit = null;
+                for (float[] b : balls) {
+                  if (b == skip) continue;
+                  float vx = b[0] - px, vy = b[1] - py, m = vx * dx + vy * dy, q = 4 * r * r - (vx * vx + vy * vy - m * m);
+                  if (m <= 0 || q < 0) continue;
+                  float u = Math.max(0, m - (float) Math.sqrt(q));
+                  if (u < t) { t = u; hit = b; }
+                }
+                float ex = px + dx * t, ey = py + dy * t;
+                paint.setStrokeWidth(depth == 0 ? 6 : 3);
+                if (t > start) c.drawLine(px + dx * start, py + dy * start, ex, ey, paint);
+                if (hit != null) {
+                  c.drawCircle(ex, ey, r, paint);
+                  float nx = (hit[0] - ex) / (2 * r), ny = (hit[1] - ey) / (2 * r), k = dx * nx + dy * ny;
+                  if (depth < 2) {
+                    trace(c, hit[0], hit[1], nx, ny, hit, depth + 1, 1.3f * r);
+                    float ax = dx - k * nx, ay = dy - k * ny, l = (float) Math.hypot(ax, ay);
+                    if (l > .05f) trace(c, ex, ey, ax / l, ay / l, hit, depth + 1, 0);
+                  }
+                  return;
+                }
+                if (tx <= ty) dx = -dx;
+                if (ty <= tx) dy = -dy;
+                px = ex; py = ey; skip = null; start = 0;
+              }
+            }
+
+            public void onDestroy() {
+              ui.removeCallbacksAndMessages(null);
+              if (draw != null) wm.removeView(draw);
+              if (bar != null) wm.removeView(bar);
+              for (View h : handles) if (h != null) wm.removeView(h);
+              if (vd != null) vd.release();
+              if (proj != null) proj.stop();
+              if (reader != null) reader.close();
+              super.onDestroy();
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BilliardAim
+          path: app/build/outputs/apk/debug/app-debug.apk
